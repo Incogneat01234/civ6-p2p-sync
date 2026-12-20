@@ -1,0 +1,26 @@
+name: Build & Release Civ6P2P.exe
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build embedded civ6_hook.dll
+        run: cargo build -p civ6-hook --release
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build single-file Civ6P2P.exe
+        run: cargo build -p civ6-p2p --release
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/Civ6P2P.exe

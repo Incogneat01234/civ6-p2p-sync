@@ -1,0 +1,39 @@
+[package]
+name = "civ6-p2p"
+version = "0.4.0"
+edition.workspace = true
+
+[[bin]]
+name = "Civ6P2P"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+blake3.workspace = true
+bytes.workspace = true
+civ6-protocol = { path = "../civ6-protocol" }
+clap = { version = "4.5", features = ["derive"] }
+iroh = "0.35"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+tao = "0.32"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon = "0.19"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+wry = "0.50"
