@@ -9,6 +9,7 @@ mod p2p;
 mod patcher;
 mod prefs;
 mod reporter;
+mod tuner;
 mod ui;
 mod updater;
 

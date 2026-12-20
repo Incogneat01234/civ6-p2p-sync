@@ -1,6 +1,6 @@
 use crate::{
-    embedded_mod, lan_bridge, launcher, mods, oos_watch, p2p, patcher, prefs, reporter, updater,
-    CHUNK_SIZE, PROTOCOL_VERSION,
+    embedded_mod, lan_bridge, launcher, mods, oos_watch, p2p, patcher, prefs, reporter, tuner,
+    updater, CHUNK_SIZE, PROTOCOL_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use civ6_protocol::manifest::{ModEntry, ModFileEntry, ModManifest};
@@ -605,7 +605,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<AppCtx>) -> Result<()> {
             respond(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#).await?;
         }
         ("POST", "/api/host-open-lobby") => {
-            // Stage 1: Launch Host Civ 6 with Civ6P2P_AutoLobby ROLE=HOST so it jumps straight into LAN lobby setup
+            // Stage 1: Enable FireTuner (4318), launch/attach Civ 6, then drive MultiplayerSelect -> LAN Host Game over TCP!
             let nonce = format!(
                 "{:x}",
                 std::time::SystemTime::now()
@@ -615,30 +615,39 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<AppCtx>) -> Result<()> {
             );
             let short = &nonce[nonce.len().saturating_sub(6)..];
             let game_tag = format!("C6P2P-{}", short);
-            let _ = embedded_mod::ensure_autolobby_mod_staged();
-            let _ = embedded_mod::write_autolobby_config("HOST", &nonce, &game_tag);
+            let enabled_now = tuner::ensure_tuner_enabled().unwrap_or(false);
             let _ = embedded_mod::ensure_net_logging_enabled();
             let override_path = ctx.state.lock().await.prefs.civ6_exe_override.clone();
             {
                 let mut s = ctx.state.lock().await;
                 s.session_game_tag = Some(game_tag.clone());
                 s.host_lobby_live = false;
-                s.status = format!("Launching Host Civ 6 into LAN Staging Room ({})...", game_tag);
+                s.status = format!("Opening Civ 6 LAN Host screen ({}) via FireTuner TCP...", game_tag);
             }
-            let c = ctx.clone();
-            let n_watch = nonce.clone();
-            tokio::spawn(async move {
-                watch_lua_markers(c.clone(), n_watch).await;
-            });
             let c2 = ctx.clone();
             tokio::spawn(async move {
-                c2.push_log(format!("Stage 1: Launching Host Civ 6 (AutoLobby tag {})...", game_tag)).await;
+                if enabled_now {
+                    c2.push_log("Enabled EnableTuner 1 in AppOptions.txt (restart Civ 6 once if already open).").await;
+                }
+                c2.push_log(format!("Stage 1: Launching/attaching Civ 6 & driving LAN Host screen ({})...", game_tag)).await;
                 match launcher::ensure_civ6_attached("host", override_path.as_deref()).await {
                     Ok(msg) => {
                         c2.state.lock().await.attach_status = msg.clone();
                         c2.push_log(msg).await;
                     }
-                    Err(e) => c2.push_log(format!("Host launch error: {}", e)).await,
+                    Err(e) => c2.push_log(format!("Host attach error: {}", e)).await,
+                }
+                match tuner::open_lan_host_screen(&game_tag).await {
+                    Ok(msg) => {
+                        let mut s = c2.state.lock().await;
+                        s.host_lobby_live = true;
+                        s.status = format!("LAN Host screen open ({})! Configure game -> click 'Bring Friends In'.", game_tag);
+                        drop(s);
+                        c2.push_log(msg).await;
+                    }
+                    Err(e) => {
+                        c2.push_log(format!("FireTuner TCP bridge: {}", e)).await;
+                    }
                 }
             });
             respond(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#).await?;
@@ -1149,34 +1158,34 @@ async fn start_join_session(ctx: Arc<AppCtx>, req: JoinReq) -> Result<()> {
                 ControlMessage::RosterUpdate { peers } => {
                     c_ctrl.state.lock().await.roster = peers;
                 }
-                ControlMessage::LobbyReady { nonce, game_tag }
-                | ControlMessage::LaunchGame { nonce, game_tag, .. } => {
+                ControlMessage::LobbyReady { nonce: _, game_tag }
+                | ControlMessage::LaunchGame { game_tag, .. } => {
                     let override_path = c_ctrl.state.lock().await.prefs.civ6_exe_override.clone();
-                    let _ = embedded_mod::ensure_autolobby_mod_staged();
-                    let _ = embedded_mod::write_autolobby_config("CLIENT", &nonce, &game_tag);
+                    let _ = tuner::ensure_tuner_enabled();
+                    let _ = embedded_mod::ensure_net_logging_enabled();
                     c_ctrl
                         .push_log(format!(
-                            "Host lobby '{}' is live! Launching Civ 6 & auto-joining...",
+                            "Host lobby '{}' is live! Launching Civ 6 & auto-joining via FireTuner TCP...",
                             game_tag
                         ))
                         .await;
-                    let c_watch = c_ctrl.clone();
-                    let n_watch = nonce.clone();
-                    tokio::spawn(async move {
-                        watch_lua_markers(c_watch, n_watch).await;
-                    });
                     match launcher::ensure_civ6_attached("client", override_path.as_deref()).await {
                         Ok(msg) => {
-                            let mut s = c_ctrl.state.lock().await;
-                            s.attach_status = msg.clone();
-                            s.status = format!(
-                                "Auto-joining Host lobby '{}' (or click Multiplayer -> Local Network).",
-                                game_tag
-                            );
-                            drop(s);
+                            c_ctrl.state.lock().await.attach_status = msg.clone();
                             c_ctrl.push_log(msg).await;
                         }
                         Err(e) => c_ctrl.push_log(format!("Auto-launch error: {}", e)).await,
+                    }
+                    match tuner::auto_join_lan_lobby(&game_tag).await {
+                        Ok(msg) => {
+                            let mut s = c_ctrl.state.lock().await;
+                            s.status = msg.clone();
+                            drop(s);
+                            c_ctrl.push_log(msg).await;
+                        }
+                        Err(e) => {
+                            c_ctrl.push_log(format!("FireTuner auto-join: {}", e)).await;
+                        }
                     }
                 }
                 _ => {}
