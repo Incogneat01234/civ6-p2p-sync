@@ -249,7 +249,8 @@ fn open_native_window(url: &str) -> Result<()> {
     let tray_rx = TrayIconEvent::receiver();
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Poll;
+        *control_flow =
+            ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(50));
 
         // Handle tray left-click -> restore window
         if let Ok(TrayIconEvent::Click {

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 const MODINFO: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<Mod id="c6p2p001-77a1-4b2e-9c11-000000000001" version="2">
+<Mod id="c6p2p001-77a1-4b2e-9c11-000000000001" version="3">
   <Properties>
     <Name>Civ 6 P2P AutoLobby Helper</Name>
     <Description>FrontEnd-only AutoHost/AutoJoin helper for Civ 6 P2P Launcher. AffectsSavedGames=0 so it never causes MP mod mismatches.</Description>
@@ -15,28 +15,94 @@ const MODINFO: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <ImportFiles id="Civ6P2P_FrontEnd_Import">
       <File>UI/Civ6P2P_Config.lua</File>
       <File>UI/Civ6P2P_AutoLobby.lua</File>
+      <File>UI/LobbyTypes.lua</File>
     </ImportFiles>
-    <AddUserInterfaces id="Civ6P2P_FrontEnd_UI">
-      <Properties>
-        <Context>FrontEnd</Context>
-      </Properties>
-      <File>UI/Civ6P2P_AutoLobby.xml</File>
-    </AddUserInterfaces>
   </FrontEndActions>
   <Files>
     <File>UI/Civ6P2P_Config.lua</File>
     <File>UI/Civ6P2P_AutoLobby.lua</File>
-    <File>UI/Civ6P2P_AutoLobby.xml</File>
+    <File>UI/LobbyTypes.lua</File>
   </Files>
 </Mod>
 "#;
 
-const AUTOLOBBY_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<Context Name="Civ6P2P_AutoLobby" />
+/// Stock Civ 6 `LobbyTypes.lua` + safe FrontEnd hook into `MultiplayerSelect` context.
+/// Civ 6 only runs `<ImportFiles>` (not `<AddUserInterfaces>`) in `<FrontEndActions>`,
+/// and `MultiplayerSelect.lua` always includes `LobbyTypes` at FrontEnd startup.
+const LOBBY_TYPES_LUA: &str = r#"-------------------------------------------------
+-- Multiplayer Lobby Types (Stock + Civ6P2P FrontEnd Hook)
+-------------------------------------------------
+MPLobbyTypes = {
+	STANDARD_INTERNET = "STANDARD_INTERNET",
+	STANDARD_LAN = "STANDARD_LAN",
+	PITBOSS_INTERNET = "PITBOSS_INTERNET",
+	PITBOSS_LAN = "PITBOSS_LAN",
+	HOTSEAT = "HOTSEAT",
+	PLAYBYCLOUD = "PLAYBYCLOUD",
+	CROSSPLAY_INTERNET = "CROSSPLAY_INTERNET",
+};
+
+function ServerTypeForMPLobbyType(mpLobbyType : string)
+	local serverType = ServerType.SERVER_TYPE_NONE;
+	if(mpLobbyType == MPLobbyTypes.STANDARD_INTERNET) then
+		serverType = ServerType.SERVER_TYPE_INTERNET;
+	elseif(mpLobbyType == MPLobbyTypes.STANDARD_LAN) then
+		serverType = ServerType.SERVER_TYPE_LAN;
+	elseif(mpLobbyType == MPLobbyTypes.PITBOSS_INTERNET or mpLobbyType == MPLobbyTypes.PITBOSS_LAN) then
+		serverType = ServerType.SERVER_TYPE_STEAM;
+	elseif(mpLobbyType == MPLobbyTypes.HOTSEAT) then
+		serverType = ServerType.SERVER_TYPE_HOTSEAT;
+	elseif(mpLobbyType == MPLobbyTypes.PLAYBYCLOUD) then
+		serverType = ServerType.SERVER_TYPE_FIRAXIS_CLOUD;
+	elseif(mpLobbyType == MPLobbyTypes.CROSSPLAY_INTERNET) then
+		serverType = ServerType.SERVER_TYPE_CROSSPLAY;
+	end
+	return serverType;
+end
+
+function GameModeTypeForMPLobbyType(mpLobbyType : string)
+	local gameMode = GameModeTypes.SINGLEPLAYER;
+	if(mpLobbyType == MPLobbyTypes.STANDARD_INTERNET) then
+		gameMode = GameModeTypes.INTERNET;
+	elseif(mpLobbyType == MPLobbyTypes.STANDARD_LAN) then
+		gameMode = GameModeTypes.LAN;
+	elseif(mpLobbyType == MPLobbyTypes.PITBOSS_INTERNET or mpLobbyType == MPLobbyTypes.PITBOSS_LAN) then
+		gameMode = GameModeTypes.SINGLEPLAYER;
+	elseif(mpLobbyType == MPLobbyTypes.HOTSEAT) then
+		gameMode = GameModeTypes.HOTSEAT;
+	elseif(mpLobbyType == MPLobbyTypes.PLAYBYCLOUD) then
+		gameMode = GameModeTypes.PLAYBYCLOUD;
+	elseif(mpLobbyType == MPLobbyTypes.CROSSPLAY_INTERNET) then
+		gameMode = GameModeTypes.CROSSPLAY;
+	end
+	return gameMode;
+end
+
+function LobbyTypeForMPLobbyType(mpLobbyType : string)
+	local lobbyType = LobbyTypes.LOBBY_NONE;
+	if(mpLobbyType == MPLobbyTypes.STANDARD_INTERNET) then
+		lobbyType = LobbyTypes.LOBBY_INTERNET;
+	elseif(mpLobbyType == MPLobbyTypes.STANDARD_LAN) then
+		lobbyType = LobbyTypes.LOBBY_LAN;
+	elseif(mpLobbyType == MPLobbyTypes.PITBOSS_INTERNET or mpLobbyType == MPLobbyTypes.PITBOSS_LAN) then
+		lobbyType = LobbyTypes.LOBBY_SERVER;
+	elseif(mpLobbyType == MPLobbyTypes.HOTSEAT) then
+		lobbyType = LobbyTypes.LOBBY_NONE;
+	elseif(mpLobbyType == MPLobbyTypes.PLAYBYCLOUD) then
+		lobbyType = LobbyTypes.LOBBY_FIRAXIS_CLOUD;
+	elseif(mpLobbyType == MPLobbyTypes.CROSSPLAY_INTERNET) then
+		lobbyType = LobbyTypes.LOBBY_CROSSPLAY;
+	end
+	return lobbyType;
+end
+
+if ContextPtr ~= nil and ContextPtr:GetID() == "MultiplayerSelect" then
+	include("Civ6P2P_AutoLobby");
+end
 "#;
 
-const AUTOLOBBY_LUA: &str = r#"-- Civ 6 P2P FrontEnd AutoLobby (v0.5.0)
--- Pure FrontEnd (AffectsSavedGames=0). Communicates state to Civ6P2P.exe via Lua.log markers.
+const AUTOLOBBY_LUA: &str = r#"-- Civ 6 P2P FrontEnd AutoLobby (v0.5.1)
+-- Runs inside MultiplayerSelect context with full access to Controls.HostGameScreen & Controls.LobbyScreen.
 include("Civ6P2P_Config");
 
 local S = ExposedMembers;
@@ -45,6 +111,8 @@ S.C6P2P_Consumed = S.C6P2P_Consumed or {};
 local function logMarker(tag)
     print("[C6P2P] " .. tag .. " " .. tostring(C6P2P_NONCE or "none"));
 end
+
+logMarker("LOADED_ROLE_" .. tostring(C6P2P_ROLE or "NONE"));
 
 if C6P2P_ROLE == nil or C6P2P_ROLE == "NONE" or S.C6P2P_Consumed[C6P2P_NONCE] then
     return;
@@ -98,19 +166,29 @@ end);
 
 ContextPtr:SetUpdate(function(dt)
     elapsed = elapsed + dt;
-    -- Wait 2.5s so MainMenu and intro popups settle cleanly
-    if not started and elapsed >= 2.5 then
+    -- Wait 2.0s so MainMenu settles cleanly
+    if not started and elapsed >= 2.0 then
         started = true;
         S.C6P2P_Consumed[C6P2P_NONCE] = true;
         logMarker("CONSUMED");
+        GameConfiguration.SetToDefaults(GameModeTypes.LAN);
+        LuaEvents.ChangeMPLobbyMode(MPLobbyTypes.STANDARD_LAN);
         if C6P2P_ROLE == "HOST" then
-            GameConfiguration.SetToDefaults();
             if C6P2P_GAME_TAG and #C6P2P_GAME_TAG > 0 then
                 GameConfiguration.SetValue("GAME_NAME", C6P2P_GAME_TAG);
             end
-            Events.SetGameEntryMethod("Host Multiplayer");
-            Network.HostGame(ServerType.SERVER_TYPE_LAN);
+            if Controls and Controls.HostGameScreen then
+                logMarker("OPENING_HOST_SCREEN");
+                UIManager:QueuePopup(Controls.HostGameScreen, PopupPriority.Current);
+            else
+                logMarker("FALLBACK_DIRECT_HOST");
+                Events.SetGameEntryMethod("Host Multiplayer");
+                Network.HostGame(ServerType.SERVER_TYPE_LAN);
+            end
         elseif C6P2P_ROLE == "CLIENT" then
+            if Controls and Controls.LobbyScreen then
+                UIManager:QueuePopup(Controls.LobbyScreen, PopupPriority.Current);
+            end
             Matchmaking.InitLobby(LobbyTypes.LOBBY_LAN);
             Matchmaking.RefreshGameList();
             lastRefresh = elapsed;
@@ -159,7 +237,7 @@ pub fn ensure_autolobby_mod_staged() -> Result<PathBuf> {
     let ui_dir = root.join("UI");
     fs::create_dir_all(&ui_dir)?;
     fs::write(root.join("Civ6P2P_AutoLobby.modinfo"), MODINFO)?;
-    fs::write(ui_dir.join("Civ6P2P_AutoLobby.xml"), AUTOLOBBY_XML)?;
+    fs::write(ui_dir.join("LobbyTypes.lua"), LOBBY_TYPES_LUA)?;
     fs::write(ui_dir.join("Civ6P2P_AutoLobby.lua"), AUTOLOBBY_LUA)?;
     let cfg = ui_dir.join("Civ6P2P_Config.lua");
     if !cfg.exists() {
