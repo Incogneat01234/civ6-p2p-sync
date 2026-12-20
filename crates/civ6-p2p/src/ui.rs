@@ -1,6 +1,6 @@
 use crate::{
-    embedded_mod, lan_bridge, launcher, mods, oos_watch, p2p, patcher, prefs, updater, CHUNK_SIZE,
-    PROTOCOL_VERSION,
+    embedded_mod, lan_bridge, launcher, mods, oos_watch, p2p, patcher, prefs, reporter, updater,
+    CHUNK_SIZE, PROTOCOL_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use civ6_protocol::manifest::{ModEntry, ModFileEntry, ModManifest};
@@ -45,6 +45,8 @@ struct UiState {
     civ6_running: bool,
     civ6_exe_detected: Option<String>,
     temp_mods_active: bool,
+    host_lobby_live: bool,
+    session_game_tag: Option<String>,
     prefs: prefs::UserPrefs,
     mods: Vec<ModUiItem>,
     enabled_mod_count: usize,
@@ -80,10 +82,27 @@ struct SavePrefsReq {
     civ6_exe_override: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ReportReq {
+    kind: Option<String>,
+    summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenUrlReq {
+    url: String,
+}
+
+#[derive(Debug, Clone)]
+struct LobbySignal {
+    nonce: String,
+    game_tag: String,
+}
+
 struct AppCtx {
     state: Mutex<UiState>,
     next_slot: AtomicU8,
-    launch_tx: broadcast::Sender<bool>,
+    launch_tx: broadcast::Sender<LobbySignal>,
 }
 
 impl AppCtx {
@@ -293,7 +312,7 @@ async fn run_backend_server(port: u16, url_tx: std::sync::mpsc::Sender<String>) 
         }
     }
 
-    let (launch_tx, _) = broadcast::channel::<bool>(16);
+    let (launch_tx, _) = broadcast::channel::<LobbySignal>(16);
     let ctx = Arc::new(AppCtx {
         state: Mutex::new(UiState {
             version: updater::CURRENT_VERSION.to_string(),
@@ -584,25 +603,117 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<AppCtx>) -> Result<()> {
             });
             respond(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#).await?;
         }
-        ("POST", "/api/launch-all") => {
-            let _ = ctx.launch_tx.send(true);
+        ("POST", "/api/host-open-lobby") => {
+            // Stage 1: Launch Host Civ 6 with Civ6P2P_AutoLobby ROLE=HOST so it jumps straight into LAN lobby setup
+            let nonce = format!(
+                "{:x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            );
+            let short = &nonce[nonce.len().saturating_sub(6)..];
+            let game_tag = format!("C6P2P-{}", short);
             let _ = embedded_mod::ensure_autolobby_mod_staged();
+            let _ = embedded_mod::write_autolobby_config("HOST", &nonce, &game_tag);
             let _ = embedded_mod::ensure_net_logging_enabled();
             let override_path = ctx.state.lock().await.prefs.civ6_exe_override.clone();
+            {
+                let mut s = ctx.state.lock().await;
+                s.session_game_tag = Some(game_tag.clone());
+                s.host_lobby_live = false;
+                s.status = format!("Launching Host Civ 6 into LAN Staging Room ({})...", game_tag);
+            }
             let c = ctx.clone();
+            let n_watch = nonce.clone();
             tokio::spawn(async move {
-                c.push_log("Broadcasting Launch Match to group + launching Civ 6 DX11...").await;
+                watch_lua_markers(c.clone(), n_watch).await;
+            });
+            let c2 = ctx.clone();
+            tokio::spawn(async move {
+                c2.push_log(format!("Stage 1: Launching Host Civ 6 (AutoLobby tag {})...", game_tag)).await;
                 match launcher::ensure_civ6_attached("host", override_path.as_deref()).await {
                     Ok(msg) => {
-                        let mut s = c.state.lock().await;
-                        s.attach_status = msg.clone();
-                        s.status = "Match live! In Civ 6: Multiplayer -> Local Network -> Create Game.".to_string();
-                        drop(s);
-                        c.push_log(msg).await;
+                        c2.state.lock().await.attach_status = msg.clone();
+                        c2.push_log(msg).await;
                     }
-                    Err(e) => c.push_log(format!("Launch/attach error: {}", e)).await,
+                    Err(e) => c2.push_log(format!("Host launch error: {}", e)).await,
                 }
             });
+            respond(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#).await?;
+        }
+        ("POST", "/api/launch-all") => {
+            // Stage 2: Bring Friends In — broadcast LobbyReady with exact game_tag so friends auto-launch & auto-join
+            let (nonce, game_tag, override_path) = {
+                let s = ctx.state.lock().await;
+                let tag = s
+                    .session_game_tag
+                    .clone()
+                    .unwrap_or_else(|| "C6P2P-LIVE".to_string());
+                let n = format!(
+                    "{:x}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                );
+                (n, tag, s.prefs.civ6_exe_override.clone())
+            };
+            let _ = ctx.launch_tx.send(LobbySignal {
+                nonce: nonce.clone(),
+                game_tag: game_tag.clone(),
+            });
+            let _ = embedded_mod::ensure_autolobby_mod_staged();
+            let _ = embedded_mod::ensure_net_logging_enabled();
+            let c = ctx.clone();
+            tokio::spawn(async move {
+                c.push_log(format!(
+                    "Stage 2: Signaled all friends to auto-launch & join lobby '{}'!",
+                    game_tag
+                ))
+                .await;
+                if launcher::find_running_civ6_pid().ok().flatten().is_none() {
+                    let _ = embedded_mod::write_autolobby_config("HOST", &nonce, &game_tag);
+                    if let Ok(msg) = launcher::ensure_civ6_attached("host", override_path.as_deref()).await {
+                        c.state.lock().await.attach_status = msg.clone();
+                        c.push_log(msg).await;
+                    }
+                }
+                c.state.lock().await.status =
+                    format!("Friends joining '{}' automatically via P2P LAN!", game_tag);
+            });
+            respond(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#).await?;
+        }
+        ("POST", "/api/build-report") => {
+            let req: ReportReq = serde_json::from_str(body).unwrap_or(ReportReq {
+                kind: Some("oos".into()),
+                summary: None,
+            });
+            let mod_lines: Vec<String> = ctx
+                .state
+                .lock()
+                .await
+                .mods
+                .iter()
+                .filter(|m| m.enabled)
+                .map(|m| format!("- {} (v{}, {})", m.name, m.version, m.status_kind))
+                .collect();
+            let rep = reporter::build_github_report(
+                req.kind.as_deref().unwrap_or("oos"),
+                req.summary.as_deref().unwrap_or(""),
+                &mod_lines,
+            );
+            let json = serde_json::to_string(&rep)?;
+            respond(&mut stream, "200 OK", "application/json", &json).await?;
+        }
+        ("POST", "/api/open-url") => {
+            if let Ok(req) = serde_json::from_str::<OpenUrlReq>(body) {
+                if req.url.starts_with("https://github.com/Incogneat01234/") {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &req.url])
+                        .spawn();
+                }
+            }
             respond(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#).await?;
         }
         ("POST", "/api/attach") => {
@@ -824,7 +935,7 @@ async fn serve_peer(
     host_name: String,
     ctx: Arc<AppCtx>,
     slot: u8,
-    mut launch_rx: broadcast::Receiver<bool>,
+    mut launch_rx: broadcast::Receiver<LobbySignal>,
 ) -> Result<()> {
     let vip = format!("127.0.0.{}", slot);
     let (mut send, mut recv) = conn.accept_bi().await?;
@@ -898,12 +1009,12 @@ async fn serve_peer(
     }
 
     tokio::spawn(async move {
-        if launch_rx.recv().await.is_ok() {
+        if let Ok(sig) = launch_rx.recv().await {
             let _ = p2p::send_control(
                 &mut send,
-                &ControlMessage::LaunchGame {
-                    dx11_only: true,
-                    auto_lobby: true,
+                &ControlMessage::LobbyReady {
+                    nonce: sig.nonce,
+                    game_tag: sig.game_tag,
                 },
             )
             .await;
@@ -1037,14 +1148,30 @@ async fn start_join_session(ctx: Arc<AppCtx>, req: JoinReq) -> Result<()> {
                 ControlMessage::RosterUpdate { peers } => {
                     c_ctrl.state.lock().await.roster = peers;
                 }
-                ControlMessage::LaunchGame { .. } => {
+                ControlMessage::LobbyReady { nonce, game_tag }
+                | ControlMessage::LaunchGame { nonce, game_tag, .. } => {
                     let override_path = c_ctrl.state.lock().await.prefs.civ6_exe_override.clone();
-                    c_ctrl.push_log("Host launched match! Starting & attaching Civ 6 DX11...").await;
+                    let _ = embedded_mod::ensure_autolobby_mod_staged();
+                    let _ = embedded_mod::write_autolobby_config("CLIENT", &nonce, &game_tag);
+                    c_ctrl
+                        .push_log(format!(
+                            "Host lobby '{}' is live! Launching Civ 6 & auto-joining...",
+                            game_tag
+                        ))
+                        .await;
+                    let c_watch = c_ctrl.clone();
+                    let n_watch = nonce.clone();
+                    tokio::spawn(async move {
+                        watch_lua_markers(c_watch, n_watch).await;
+                    });
                     match launcher::ensure_civ6_attached("client", override_path.as_deref()).await {
                         Ok(msg) => {
                             let mut s = c_ctrl.state.lock().await;
                             s.attach_status = msg.clone();
-                            s.status = "Civ 6 ready! Click Multiplayer -> Local Network -> Join Host.".to_string();
+                            s.status = format!(
+                                "Auto-joining Host lobby '{}' (or click Multiplayer -> Local Network).",
+                                game_tag
+                            );
                             drop(s);
                             c_ctrl.push_log(msg).await;
                         }
@@ -1058,6 +1185,54 @@ async fn start_join_session(ctx: Arc<AppCtx>, req: JoinReq) -> Result<()> {
 
     tokio::spawn(oos_watch::watch_oos_logs());
     lan_bridge::run_client_lan_bridge(conn, 62910, 62057).await
+}
+
+/// Tails Civ 6's `Lua.log` for `[C6P2P]` FrontEnd markers (`CONSUMED`, `HOST_READY`, `CLIENT_JOINED`).
+/// Resets `Civ6P2P_Config.lua` to `NONE` immediately on `CONSUMED` so returning to Main Menu never re-triggers.
+async fn watch_lua_markers(ctx: Arc<AppCtx>, expected_nonce: String) {
+    let mut offset = embedded_mod::find_lua_log()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    for _ in 0..240 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let Some(path) = embedded_mod::find_lua_log() else {
+            continue;
+        };
+        let Ok(content) = std::fs::read(&path) else {
+            continue;
+        };
+        let len = content.len() as u64;
+        if len < offset {
+            offset = 0;
+        }
+        if len == offset {
+            continue;
+        }
+        let slice = String::from_utf8_lossy(&content[offset as usize..]);
+        offset = len;
+        for line in slice.lines() {
+            if !line.contains("[C6P2P]") || !line.contains(&expected_nonce) {
+                continue;
+            }
+            if line.contains("CONSUMED") {
+                embedded_mod::reset_autolobby_config();
+                ctx.push_log("AutoLobby one-shot config consumed and reset cleanly.").await;
+            } else if line.contains("HOST_READY") {
+                let mut s = ctx.state.lock().await;
+                s.host_lobby_live = true;
+                s.status = "Host Civ 6 Staging Room is LIVE! Click 'Bring Friends In' when settings are ready.".to_string();
+                drop(s);
+                ctx.push_log("Detected Host Civ 6 Staging Room LIVE!").await;
+            } else if line.contains("CLIENT_JOINED") {
+                ctx.push_log("Auto-joined Host Staging Room successfully!").await;
+                return;
+            } else if line.contains("JOIN_FAILED") || line.contains("JOIN_TIMEOUT") {
+                ctx.push_log(format!("AutoLobby notice: {}", line.trim())).await;
+            }
+        }
+    }
 }
 
 const INDEX_HTML: &str = r#"<!doctype html>
@@ -1456,6 +1631,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
       </div>
       <div class="row">
         <button class="btn btn-sec" onclick="attachNow()">Attach Civ 6</button>
+        <button class="btn btn-sec" onclick="openReportModal()">Report Issue / Mod</button>
         <button class="btn btn-sec" onclick="checkUpdate()">Check Updates</button>
       </div>
     </div>
@@ -1498,7 +1674,8 @@ const INDEX_HTML: &str = r#"<!doctype html>
                 <div class="row">
                   <button class="btn btn-sec" onclick="copyCode()">Copy Join Code</button>
                 </div>
-                <button class="btn btn-green" onclick="launchAll()">Launch Match for Everyone</button>
+                <button class="btn btn-sec" style="width:100%;margin-top:8px;" onclick="hostOpenLobby()">1. Launch Civ 6 &amp; Open LAN Lobby</button>
+                <button class="btn btn-green" id="bringFriendsBtn" onclick="launchAll()">2. Bring Friends In (Auto-Join Lobby)</button>
               </div>
             </div>
           </div>
@@ -1564,6 +1741,24 @@ const INDEX_HTML: &str = r#"<!doctype html>
     </div>
   </main>
 
+  <div id="reportModal" style="display:none;position:fixed;inset:0;background:rgba(5,8,15,0.82);align-items:center;justify-content:center;z-index:50;padding:24px;">
+    <div class="card" style="width:100%;max-width:680px;max-height:85vh;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <h2 style="margin:0">Report Issue or Mod to GitHub</h2>
+        <button class="btn btn-sec" onclick="closeReportModal()">Close</button>
+      </div>
+      <p style="margin-bottom:10px;">PII (username, SteamID, non-loopback IPs, emails) is scrubbed automatically before opening GitHub.</p>
+      <label>Short Summary (optional)</label>
+      <input id="repSummary" placeholder="e.g., Turn 42 desync or mod needing patch..." onchange="refreshReport()" />
+      <label>Sanitized Report Preview</label>
+      <textarea id="repPreview" readonly style="width:100%;height:240px;background:#070b12;color:#9cb3cf;border:1px solid var(--border);border-radius:8px;padding:10px;font-family:ui-monospace,Consolas,monospace;font-size:11px;margin-bottom:12px;resize:none;"></textarea>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="btn btn-sec" onclick="copyReport()">Copy Full Report</button>
+        <button class="btn btn-gold" style="width:auto;" onclick="submitReportGitHub()">Open Pre-Filled GitHub Issue</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
 
 <script>
@@ -1622,9 +1817,41 @@ async function startJoin() {
   toast('Connecting P2P to host...');
 }
 
+async function hostOpenLobby() {
+  await post('/api/host-open-lobby');
+  toast('Launching Host Civ 6 into LAN Staging Room...');
+}
+
 async function launchAll() {
   await post('/api/launch-all');
-  toast('Launching Civ 6 for the whole group!');
+  toast('Signaling all friends to auto-launch & join your lobby!');
+}
+
+let lastReport = null;
+async function openReportModal() {
+  document.getElementById('reportModal').style.display = 'flex';
+  await refreshReport();
+}
+function closeReportModal() {
+  document.getElementById('reportModal').style.display = 'none';
+}
+async function refreshReport() {
+  const summary = document.getElementById('repSummary').value.trim();
+  lastReport = await post('/api/build-report', { kind: 'oos', summary });
+  document.getElementById('repPreview').value = lastReport.scrubbed_markdown || '';
+}
+function copyReport() {
+  if (!lastReport) return;
+  navigator.clipboard.writeText(lastReport.scrubbed_markdown);
+  toast('Full sanitized report copied to clipboard!');
+}
+async function submitReportGitHub() {
+  if (!lastReport) await refreshReport();
+  if (lastReport && lastReport.was_truncated_for_url) {
+    navigator.clipboard.writeText(lastReport.scrubbed_markdown);
+    toast('Full report copied to clipboard; opening GitHub...');
+  }
+  await post('/api/open-url', { url: lastReport.github_issue_url });
 }
 
 async function attachNow() {

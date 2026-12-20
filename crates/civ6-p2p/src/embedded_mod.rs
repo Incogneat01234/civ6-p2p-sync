@@ -3,40 +3,199 @@ use std::fs;
 use std::path::PathBuf;
 
 const MODINFO: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<Mod id="c6p2p001-77a1-4b2e-9c11-000000000001" version="1">
+<Mod id="c6p2p001-77a1-4b2e-9c11-000000000001" version="2">
   <Properties>
     <Name>Civ 6 P2P AutoLobby Helper</Name>
-    <Description>Read-only UI helper for Civ 6 P2P Launcher. Logs LAN lobby status without mutating GameCore state.</Description>
+    <Description>FrontEnd-only AutoHost/AutoJoin helper for Civ 6 P2P Launcher. AffectsSavedGames=0 so it never causes MP mod mismatches.</Description>
     <Authors>Civ6P2P</Authors>
+    <AffectsSavedGames>0</AffectsSavedGames>
     <CompatibleVersions>1.2,2.0</CompatibleVersions>
   </Properties>
   <FrontEndActions>
-    <ImportFiles id="Civ6P2P_FrontEnd">
-      <File>UI/Civ6P2P_Status.lua</File>
+    <ImportFiles id="Civ6P2P_FrontEnd_Import">
+      <File>UI/Civ6P2P_Config.lua</File>
+      <File>UI/Civ6P2P_AutoLobby.lua</File>
     </ImportFiles>
+    <AddUserInterfaces id="Civ6P2P_FrontEnd_UI">
+      <Properties>
+        <Context>FrontEnd</Context>
+      </Properties>
+      <File>UI/Civ6P2P_AutoLobby.xml</File>
+    </AddUserInterfaces>
   </FrontEndActions>
   <Files>
-    <File>UI/Civ6P2P_Status.lua</File>
+    <File>UI/Civ6P2P_Config.lua</File>
+    <File>UI/Civ6P2P_AutoLobby.lua</File>
+    <File>UI/Civ6P2P_AutoLobby.xml</File>
   </Files>
 </Mod>
 "#;
 
-const STATUS_LUA: &str = r#"-- Civ 6 P2P Read-Only UI Helper (Zero GameCore mutation, 100% MP deterministic)
-print("[Civ6P2P] AutoLobby UI Helper loaded. Use Multiplayer -> Local Network to connect via P2P tunnel.");
+const AUTOLOBBY_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<Context Name="Civ6P2P_AutoLobby" />
 "#;
 
-/// Stages the tiny bundled read-only UI helper mod into Civ 6's Documents\Mods folder.
-pub fn ensure_autolobby_mod_staged() -> Result<PathBuf> {
-    let root = crate::mods::resolve_documents_dir()?
+const AUTOLOBBY_LUA: &str = r#"-- Civ 6 P2P FrontEnd AutoLobby (v0.5.0)
+-- Pure FrontEnd (AffectsSavedGames=0). Communicates state to Civ6P2P.exe via Lua.log markers.
+include("Civ6P2P_Config");
+
+local S = ExposedMembers;
+S.C6P2P_Consumed = S.C6P2P_Consumed or {};
+
+local function logMarker(tag)
+    print("[C6P2P] " .. tag .. " " .. tostring(C6P2P_NONCE or "none"));
+end
+
+if C6P2P_ROLE == nil or C6P2P_ROLE == "NONE" or S.C6P2P_Consumed[C6P2P_NONCE] then
+    return;
+end
+
+local elapsed = 0;
+local started = false;
+local inFlight = false;
+local attempts = 0;
+local lastRefresh = 0;
+
+local function tryJoinHost()
+    if C6P2P_ROLE ~= "CLIENT" or inFlight then return; end
+    local list = Matchmaking.GetGameList();
+    if list == nil then return; end
+    for _, g in ipairs(list) do
+        if g.serverName == C6P2P_GAME_TAG or (C6P2P_GAME_TAG == "" and g.serverID ~= nil) then
+            inFlight = true;
+            attempts = attempts + 1;
+            logMarker("JOINING");
+            local ok = Network.JoinGame(g.serverID);
+            if not ok then
+                inFlight = false;
+                logMarker("JOIN_CALL_FAILED");
+            end
+            return;
+        end
+    end
+end
+
+Events.MultiplayerGameListUpdated.Add(function()
+    tryJoinHost();
+end);
+
+Events.MultiplayerJoinRoomComplete.Add(function()
+    if C6P2P_ROLE == "HOST" then
+        logMarker("HOST_READY");
+    elseif C6P2P_ROLE == "CLIENT" then
+        logMarker("CLIENT_JOINED");
+    end
+    ContextPtr:ClearUpdate();
+end);
+
+Events.MultiplayerJoinRoomFailed.Add(function(reason)
+    inFlight = false;
+    logMarker("JOIN_FAILED_" .. tostring(reason));
+    if attempts >= 3 then
+        ContextPtr:ClearUpdate();
+    end
+end);
+
+ContextPtr:SetUpdate(function(dt)
+    elapsed = elapsed + dt;
+    -- Wait 2.5s so MainMenu and intro popups settle cleanly
+    if not started and elapsed >= 2.5 then
+        started = true;
+        S.C6P2P_Consumed[C6P2P_NONCE] = true;
+        logMarker("CONSUMED");
+        if C6P2P_ROLE == "HOST" then
+            GameConfiguration.SetToDefaults();
+            if C6P2P_GAME_TAG and #C6P2P_GAME_TAG > 0 then
+                GameConfiguration.SetValue("GAME_NAME", C6P2P_GAME_TAG);
+            end
+            Events.SetGameEntryMethod("Host Multiplayer");
+            Network.HostGame(ServerType.SERVER_TYPE_LAN);
+        elseif C6P2P_ROLE == "CLIENT" then
+            Matchmaking.InitLobby(LobbyTypes.LOBBY_LAN);
+            Matchmaking.RefreshGameList();
+            lastRefresh = elapsed;
+        end
+    elseif started and C6P2P_ROLE == "CLIENT" and not inFlight then
+        if elapsed - lastRefresh >= 3.0 then
+            lastRefresh = elapsed;
+            Matchmaking.RefreshGameList();
+            tryJoinHost();
+        end
+        if elapsed >= 60.0 then
+            logMarker("JOIN_TIMEOUT");
+            ContextPtr:ClearUpdate();
+        end
+    end
+end);
+"#;
+
+pub fn autolobby_root_dir() -> Result<PathBuf> {
+    Ok(crate::mods::resolve_documents_dir()?
         .join("My Games")
         .join("Sid Meier's Civilization VI")
         .join("Mods")
-        .join("Civ6P2P_AutoLobby");
+        .join("Civ6P2P_AutoLobby"))
+}
+
+/// Atomically writes `Civ6P2P_Config.lua` so the FrontEnd helper knows its one-shot role.
+pub fn write_autolobby_config(role: &str, nonce: &str, game_tag: &str) -> Result<PathBuf> {
+    let root = autolobby_root_dir()?;
+    let ui_dir = root.join("UI");
+    fs::create_dir_all(&ui_dir)?;
+    let cfg_path = ui_dir.join("Civ6P2P_Config.lua");
+    let tmp_path = ui_dir.join("Civ6P2P_Config.lua.tmp");
+    let content = format!(
+        "-- Auto-generated by Civ6P2P Launcher (one-shot config)\nC6P2P_ROLE = {:?};\nC6P2P_NONCE = {:?};\nC6P2P_GAME_TAG = {:?};\n",
+        role, nonce, game_tag
+    );
+    fs::write(&tmp_path, content)?;
+    fs::rename(&tmp_path, &cfg_path)?;
+    Ok(cfg_path)
+}
+
+/// Stages the bundled FrontEnd AutoLobby helper mod with default `ROLE = "NONE"`.
+pub fn ensure_autolobby_mod_staged() -> Result<PathBuf> {
+    let root = autolobby_root_dir()?;
     let ui_dir = root.join("UI");
     fs::create_dir_all(&ui_dir)?;
     fs::write(root.join("Civ6P2P_AutoLobby.modinfo"), MODINFO)?;
-    fs::write(ui_dir.join("Civ6P2P_Status.lua"), STATUS_LUA)?;
+    fs::write(ui_dir.join("Civ6P2P_AutoLobby.xml"), AUTOLOBBY_XML)?;
+    fs::write(ui_dir.join("Civ6P2P_AutoLobby.lua"), AUTOLOBBY_LUA)?;
+    let cfg = ui_dir.join("Civ6P2P_Config.lua");
+    if !cfg.exists() {
+        write_autolobby_config("NONE", "none", "")?;
+    }
     Ok(root)
+}
+
+/// Resets `Civ6P2P_Config.lua` back to `NONE` so returning to Main Menu never re-triggers.
+pub fn reset_autolobby_config() {
+    let _ = write_autolobby_config("NONE", "none", "");
+}
+
+/// Locates Civ 6's `Lua.log` for watching `[C6P2P]` FrontEnd markers.
+pub fn find_lua_log() -> Option<PathBuf> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local)
+            .join("Firaxis Games")
+            .join("Sid Meier's Civilization VI")
+            .join("Logs")
+            .join("Lua.log");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(docs) = crate::mods::resolve_documents_dir() {
+        let p = docs
+            .join("My Games")
+            .join("Sid Meier's Civilization VI")
+            .join("Logs")
+            .join("Lua.log");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// Ensures `NetMessageLogs 1` is enabled in Civ 6's `UserOptions.txt` for live OOS diagnostics.

@@ -51,6 +51,13 @@ pub enum ControlMessage {
     LaunchGame {
         dx11_only: bool,
         auto_lobby: bool,
+        nonce: String,
+        game_tag: String,
+    },
+    /// Host signals its Civ 6 LAN Staging Room is live so friends auto-launch and auto-join.
+    LobbyReady {
+        nonce: String,
+        game_tag: String,
     },
     /// Diagnostic OOS / AutoArchive mismatch report from either peer.
     OosReport {

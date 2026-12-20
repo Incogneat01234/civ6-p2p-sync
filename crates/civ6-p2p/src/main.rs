@@ -8,6 +8,7 @@ mod oos_watch;
 mod p2p;
 mod patcher;
 mod prefs;
+mod reporter;
 mod ui;
 mod updater;
 
