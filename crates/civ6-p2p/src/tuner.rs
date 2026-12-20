@@ -131,13 +131,37 @@ async fn find_context_state(stream: &mut TcpStream, target_ctx: &str) -> Result<
     Ok(None)
 }
 
-/// Connects to Civ 6 via FireTuner TCP 4318, dynamically locates the `HostGame` Lua state,
-/// and pops the stock LAN Host Game Setup screen with `GAME_NAME = game_tag` pre-filled.
+/// Connects to FireTuner TCP 4318 and polls until the target FrontEnd Lua state (`HostGame` or `Lobby`)
+/// has finished initializing after Civ 6's boot loading screen (up to `max_wait_secs`).
+async fn wait_for_context_state(target_ctx: &str, max_wait_secs: u64) -> Result<(TcpStream, u32)> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(max_wait_secs);
+    let mut stream = connect_with_retry(max_wait_secs).await?;
+
+    loop {
+        if let Ok(Some(idx)) = find_context_state(&mut stream, target_ctx).await {
+            // Brief settle so MainMenu UI finishes its initial frame before popping HostGame/Lobby
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            return Ok((stream, idx));
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "Timed out waiting for Civ 6 '{}' Lua state after {}s",
+                target_ctx,
+                max_wait_secs
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Reconnect cleanly if Civ 6 reset the tuner socket during startup
+        if stream.peer_addr().is_err() {
+            stream = connect_with_retry(15).await?;
+        }
+    }
+}
+
+/// Connects to Civ 6 via FireTuner TCP 4318, waits until the `HostGame` Lua state finishes booting,
+/// and automatically pops the stock LAN Host Game Setup screen with `GAME_NAME = game_tag` pre-filled.
 pub async fn open_lan_host_screen(game_tag: &str) -> Result<String> {
-    let mut stream = connect_with_retry(30).await?;
-    let Some(host_idx) = find_context_state(&mut stream, "HostGame").await? else {
-        bail!("HostGame Lua state not found (make sure Civ 6 is at the Main Menu)");
-    };
+    let (mut stream, host_idx) = wait_for_context_state("HostGame", 90).await?;
 
     let lua = format!(
         concat!(
@@ -159,13 +183,10 @@ pub async fn open_lan_host_screen(game_tag: &str) -> Result<String> {
     ))
 }
 
-/// Connects to Civ 6 via FireTuner TCP 4318, dynamically locates the `Lobby` Lua state,
+/// Connects to Civ 6 via FireTuner TCP 4318, waits until the `Lobby` Lua state finishes booting,
 /// opens the Local Network browser, refreshes, and auto-joins the Host room matching `game_tag`.
 pub async fn auto_join_lan_lobby(game_tag: &str) -> Result<String> {
-    let mut stream = connect_with_retry(30).await?;
-    let Some(lobby_idx) = find_context_state(&mut stream, "Lobby").await? else {
-        bail!("Lobby Lua state not found (make sure Civ 6 is at the Main Menu)");
-    };
+    let (mut stream, lobby_idx) = wait_for_context_state("Lobby", 90).await?;
 
     let open_lua = concat!(
         "GameConfiguration.SetToDefaults(GameModeTypes.LAN); ",
