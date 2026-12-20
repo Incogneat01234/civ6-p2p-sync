@@ -8,8 +8,8 @@ use tokio::net::TcpStream;
 const TUNER_ADDR: &str = "127.0.0.1:4318";
 const MSG_TYPE_COMMAND: u32 = 3;
 
-/// Ensures `EnableTuner 1` is set in `%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI\AppOptions.txt`
-/// so Civ 6 exposes its loopback-only FireTuner Lua TCP server on `127.0.0.1:4318`.
+/// Ensures `EnableTuner 1` and `PlayIntroVideo 0` (skips opening movie!) are set in
+/// `%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI\AppOptions.txt`.
 pub fn ensure_tuner_enabled() -> Result<bool> {
     let local = std::env::var("LOCALAPPDATA").context("LOCALAPPDATA not set")?;
     let path = PathBuf::from(local)
@@ -20,8 +20,14 @@ pub fn ensure_tuner_enabled() -> Result<bool> {
         return Ok(false);
     }
     let text = fs::read_to_string(&path)?;
-    if text.contains("EnableTuner 0") {
-        let updated = text.replace("EnableTuner 0", "EnableTuner 1");
+    let mut updated = text.clone();
+    if updated.contains("EnableTuner 0") {
+        updated = updated.replace("EnableTuner 0", "EnableTuner 1");
+    }
+    if updated.contains("PlayIntroVideo 1") {
+        updated = updated.replace("PlayIntroVideo 1", "PlayIntroVideo 0");
+    }
+    if updated != text {
         fs::write(&path, updated)?;
         return Ok(true);
     }
@@ -56,10 +62,11 @@ async fn recv_packet(stream: &mut TcpStream, timeout_ms: u64) -> Result<Option<(
     }
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).await?;
-    while buf.last() == Some(&0) {
-        buf.pop();
-    }
-    Ok(Some((msg_type, String::from_utf8_lossy(&buf).into_owned())))
+    let clean = String::from_utf8_lossy(&buf)
+        .replace('\0', " ")
+        .trim()
+        .to_string();
+    Ok(Some((msg_type, clean)))
 }
 
 /// Connects to Civ 6's FireTuner TCP port (`127.0.0.1:4318`) with retries while the game boots.
@@ -82,124 +89,91 @@ async fn connect_with_retry(max_wait_secs: u64) -> Result<TcpStream> {
     }
 }
 
-/// Queries Civ 6 (`LSQ`) for all active Lua states and returns `(index, name)` pairs.
-pub async fn list_lua_states(stream: &mut TcpStream) -> Result<Vec<(u32, String)>> {
-    // Drain any banner packets first
-    while recv_packet(stream, 150).await?.is_some() {}
-
-    send_packet(stream, MSG_TYPE_COMMAND, "LSQ").await?;
-    let mut states = Vec::new();
-    let mut idx = 0u32;
-    while let Some((_t, text)) = recv_packet(stream, 400).await? {
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            // Format varies by build: either "0:MainMenu" or sequential state names
-            if let Some((num, name)) = trimmed.split_once(':') {
-                if let Ok(parsed) = num.trim().parse::<u32>() {
-                    states.push((parsed, name.trim().to_string()));
-                    continue;
-                }
-            }
-            states.push((idx, trimmed.to_string()));
-            idx += 1;
-        }
-    }
-    Ok(states)
-}
-
-/// Executes a Lua snippet inside the specified FireTuner Lua state index.
+/// Executes a Lua snippet inside the specified FireTuner Lua state index and reads output
+/// until the `type=3` terminator packet arrives.
 pub async fn exec_in_state(stream: &mut TcpStream, state_idx: u32, lua_code: &str) -> Result<String> {
     let cmd = format!("CMD:{}:{}", state_idx, lua_code);
     send_packet(stream, MSG_TYPE_COMMAND, &cmd).await?;
-    let mut reply = String::new();
-    while let Some((_t, text)) = recv_packet(stream, 400).await? {
-        if !text.is_empty() {
-            reply.push_str(&text);
-            reply.push('\n');
+    let mut out = String::new();
+    for _ in 0..8 {
+        match recv_packet(stream, 400).await? {
+            Some((3, ref s)) if s.is_empty() => break,
+            Some((_, s)) if !s.is_empty() => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&s);
+            }
+            Some(_) => {}
+            None => break,
         }
     }
-    Ok(reply)
+    Ok(out)
 }
 
-/// Connects to Civ 6 via FireTuner TCP 4318, locates `MultiplayerSelect` (or `MainMenu`),
-/// and opens the stock LAN Host Game screen with `GAME_NAME = game_tag` pre-filled.
+/// Dynamically probes active FrontEnd Lua states (`0..48`) to locate a context by `ContextPtr:GetID()`.
+async fn find_context_state(stream: &mut TcpStream, target_ctx: &str) -> Result<Option<u32>> {
+    let needle = format!("CTX={}", target_ctx);
+    for idx in 0..48u32 {
+        let resp = exec_in_state(
+            stream,
+            idx,
+            "print('CTX=' .. tostring(ContextPtr and ContextPtr:GetID() or 'NONE'))",
+        )
+        .await?;
+        if resp.contains("Invalid Lua State") || resp.contains("Bad lua state") {
+            break;
+        }
+        if resp.contains(&needle) {
+            return Ok(Some(idx));
+        }
+    }
+    Ok(None)
+}
+
+/// Connects to Civ 6 via FireTuner TCP 4318, dynamically locates the `HostGame` Lua state,
+/// and pops the stock LAN Host Game Setup screen with `GAME_NAME = game_tag` pre-filled.
 pub async fn open_lan_host_screen(game_tag: &str) -> Result<String> {
-    let mut stream = connect_with_retry(25).await?;
-    let states = list_lua_states(&mut stream).await?;
-    let target = states
-        .iter()
-        .find(|(_, name)| name.eq_ignore_ascii_case("MultiplayerSelect") || name.contains("MultiplayerSelect"))
-        .or_else(|| states.iter().find(|(_, name)| name.contains("MainMenu")));
-
-    let Some((idx, state_name)) = target else {
-        bail!(
-            "MultiplayerSelect/MainMenu Lua state not found (states seen: {})",
-            states.len()
-        );
+    let mut stream = connect_with_retry(30).await?;
+    let Some(host_idx) = find_context_state(&mut stream, "HostGame").await? else {
+        bail!("HostGame Lua state not found (make sure Civ 6 is at the Main Menu)");
     };
 
-    let lua = if state_name.contains("MultiplayerSelect") {
-        format!(
-            concat!(
-                "GameConfiguration.SetToDefaults(GameModeTypes.LAN); ",
-                "LuaEvents.ChangeMPLobbyMode(MPLobbyTypes.STANDARD_LAN); ",
-                "GameConfiguration.SetValue('GAME_NAME', '{}'); ",
-                "UIManager:QueuePopup(Controls.HostGameScreen, PopupPriority.Current); ",
-                "print('[C6P2P] OPENED_LAN_HOST_SCREEN');"
-            ),
-            game_tag
-        )
-    } else {
-        format!(
-            concat!(
-                "GameConfiguration.SetToDefaults(GameModeTypes.LAN); ",
-                "GameConfiguration.SetValue('GAME_NAME', '{}'); ",
-                "Events.SetGameEntryMethod('Host Multiplayer'); ",
-                "Network.HostGame(ServerType.SERVER_TYPE_LAN); ",
-                "print('[C6P2P] DIRECT_HOST_LAN');"
-            ),
-            game_tag
-        )
-    };
+    let lua = format!(
+        concat!(
+            "GameConfiguration.SetToDefaults(GameModeTypes.LAN); ",
+            "LuaEvents.ChangeMPLobbyMode('STANDARD_LAN'); ",
+            "GameConfiguration.SetValue('GAME_NAME', '{}'); ",
+            "UIManager:QueuePopup(ContextPtr, PopupPriority.Current); ",
+            "print('HOSTGAME_POPPED');"
+        ),
+        game_tag
+    );
 
-    let out = exec_in_state(&mut stream, *idx, &lua).await?;
+    let out = exec_in_state(&mut stream, host_idx, &lua).await?;
     Ok(format!(
-        "Opened Civ 6 LAN Host screen via FireTuner state {} ({}): {}",
-        idx,
-        state_name,
-        out.trim()
+        "Opened Civ 6 LAN Host Game screen (state {}, tag '{}'): {}",
+        host_idx,
+        game_tag,
+        out.replace('\n', " | ")
     ))
 }
 
-/// Connects to Civ 6 via FireTuner TCP 4318, opens the stock LAN Lobby browser,
-/// refreshes the game list, and auto-joins the Host room matching `game_tag`.
+/// Connects to Civ 6 via FireTuner TCP 4318, dynamically locates the `Lobby` Lua state,
+/// opens the Local Network browser, refreshes, and auto-joins the Host room matching `game_tag`.
 pub async fn auto_join_lan_lobby(game_tag: &str) -> Result<String> {
-    let mut stream = connect_with_retry(25).await?;
-    let states = list_lua_states(&mut stream).await?;
-
-    if let Some((idx, _)) = states.iter().find(|(_, n)| n.contains("MultiplayerSelect")) {
-        let open_lua = concat!(
-            "GameConfiguration.SetToDefaults(GameModeTypes.LAN); ",
-            "LuaEvents.ChangeMPLobbyMode(MPLobbyTypes.STANDARD_LAN); ",
-            "UIManager:QueuePopup(Controls.LobbyScreen, PopupPriority.Current);"
-        );
-        let _ = exec_in_state(&mut stream, *idx, open_lua).await;
-    }
-
-    // Give LobbyScreen a moment to initialize, then poll Matchmaking.GetGameList() and join exact GAME_TAG
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let states2 = list_lua_states(&mut stream).await?;
-    let lobby_state = states2
-        .iter()
-        .find(|(_, n)| n.eq_ignore_ascii_case("Lobby") || n.ends_with("/Lobby") || n.ends_with("\\Lobby"))
-        .or_else(|| states2.iter().find(|(_, n)| n.contains("MultiplayerSelect")));
-
-    let Some((lidx, lname)) = lobby_state else {
-        bail!("Lobby Lua state not found");
+    let mut stream = connect_with_retry(30).await?;
+    let Some(lobby_idx) = find_context_state(&mut stream, "Lobby").await? else {
+        bail!("Lobby Lua state not found (make sure Civ 6 is at the Main Menu)");
     };
+
+    let open_lua = concat!(
+        "GameConfiguration.SetToDefaults(GameModeTypes.LAN); ",
+        "LuaEvents.ChangeMPLobbyMode('STANDARD_LAN'); ",
+        "UIManager:QueuePopup(ContextPtr, PopupPriority.Current);"
+    );
+    let _ = exec_in_state(&mut stream, lobby_idx, open_lua).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
 
     let join_lua = format!(
         concat!(
@@ -209,7 +183,7 @@ pub async fn auto_join_lan_lobby(game_tag: &str) -> Result<String> {
             "for _, g in ipairs(list) do ",
             "  if g.serverName == '{}' or '{}' == '' then ",
             "    Network.JoinGame(g.serverID); ",
-            "    print('[C6P2P] AUTO_JOINED ' .. tostring(g.serverName)); ",
+            "    print('AUTO_JOINED:' .. tostring(g.serverName)); ",
             "    return; ",
             "  end ",
             "end"
@@ -217,16 +191,19 @@ pub async fn auto_join_lan_lobby(game_tag: &str) -> Result<String> {
         game_tag, game_tag
     );
 
-    for _ in 0..10 {
-        let out = exec_in_state(&mut stream, *lidx, &join_lua).await?;
-        if out.contains("AUTO_JOINED") {
-            return Ok(format!("Auto-joined Host lobby '{}' via FireTuner ({})", game_tag, lname));
+    for _ in 0..12 {
+        let out = exec_in_state(&mut stream, lobby_idx, &join_lua).await?;
+        if out.contains("AUTO_JOINED:") {
+            return Ok(format!(
+                "Auto-joined Host lobby '{}' via FireTuner (state {})!",
+                game_tag, lobby_idx
+            ));
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
     Ok(format!(
-        "Opened Local Network lobby browser ({}); click '{}' to join.",
-        lname, game_tag
+        "Opened Local Network lobby browser (state {}); click '{}' to join.",
+        lobby_idx, game_tag
     ))
 }

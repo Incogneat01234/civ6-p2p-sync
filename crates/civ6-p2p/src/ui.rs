@@ -1197,8 +1197,7 @@ async fn start_join_session(ctx: Arc<AppCtx>, req: JoinReq) -> Result<()> {
     lan_bridge::run_client_lan_bridge(conn, 62910, 62057).await
 }
 
-/// Tails Civ 6's `Lua.log` for `[C6P2P]` FrontEnd markers (`CONSUMED`, `HOST_READY`, `CLIENT_JOINED`).
-/// Resets `Civ6P2P_Config.lua` to `NONE` immediately on `CONSUMED` so returning to Main Menu never re-triggers.
+#[allow(dead_code)]
 async fn watch_lua_markers(ctx: Arc<AppCtx>, expected_nonce: String) {
     let mut offset = embedded_mod::find_lua_log()
         .and_then(|p| std::fs::metadata(p).ok())

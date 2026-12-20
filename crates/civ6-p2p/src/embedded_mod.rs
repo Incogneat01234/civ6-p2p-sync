@@ -246,7 +246,7 @@ pub fn ensure_autolobby_mod_staged() -> Result<PathBuf> {
     Ok(root)
 }
 
-/// Resets `Civ6P2P_Config.lua` back to `NONE` so returning to Main Menu never re-triggers.
+#[allow(dead_code)]
 pub fn reset_autolobby_config() {
     let _ = write_autolobby_config("NONE", "none", "");
 }
